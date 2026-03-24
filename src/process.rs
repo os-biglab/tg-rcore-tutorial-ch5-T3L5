@@ -54,6 +54,8 @@ pub struct Process {
     pub stride: usize,
     /// 进程优先级（>= 2）
     pub priority: usize,
+    /// framebuffer 是否已映射到固定用户虚拟地址。
+    pub fb_mapped: bool,
 }
 
 impl Process {
@@ -97,6 +99,7 @@ impl Process {
             program_brk: self.program_brk,
             stride: self.stride,
             priority: self.priority,
+            fb_mapped: self.fb_mapped,
         })
     }
 
@@ -202,6 +205,7 @@ impl Process {
             program_brk: heap_bottom,
             stride: 0,
             priority: 16,
+            fb_mapped: false,
         })
     }
 

@@ -40,9 +40,12 @@
 #![cfg_attr(not(target_arch = "riscv64"), allow(dead_code, unused_imports))]
 
 /// 进程模块：定义 Process 结构体及其方法（from_elf、fork、exec 等）
+mod gpu;
+mod plic;
 mod process;
 /// 处理器模块：定义 PROCESSOR 全局变量和进程管理器 ProcManager
 mod processor;
+mod uart;
 
 #[macro_use]
 extern crate tg_console;
@@ -131,6 +134,12 @@ const MEMORY: usize = 48 << 20;
 /// 用于解决切换 satp（页表基地址）时代码地址失效的问题。
 const PROTAL_TRANSIT: VPN<Sv39> = VPN::MAX;
 
+const SYSCALL_FRAMEBUFFER: usize = 0x1000_0001;
+const SYSCALL_FRAMEBUFFER_FLUSH: usize = 0x1000_0002;
+const SYSCALL_SET_INPUT_MODE: usize = 0x1000_0003;
+const SYSCALL_MQ_SEND: usize = 0x1000_0010;
+const SYSCALL_MQ_RECV: usize = 0x1000_0011;
+
 /// 内核地址空间的全局存储
 ///
 /// 使用 UnsafeCell + MaybeUninit 实现延迟初始化，
@@ -218,6 +227,11 @@ extern "C" fn rust_main() -> ! {
     assert!(portal_layout.size() < 1 << Sv39::PAGE_BITS);
     // 步骤 5：建立内核地址空间并激活 Sv39 分页
     kernel_space(layout, MEMORY, portal_ptr as _);
+    #[cfg(target_arch = "riscv64")]
+    {
+        impls::init_graphics();
+        impls::init_input();
+    }
     // 步骤 6：初始化异界传送门（设置传送门页面的虚拟地址和 slot 数量）
     let portal = unsafe { MultislotPortal::init_transit(PROTAL_TRANSIT.base().val(), 1) };
     // 步骤 7：初始化系统调用处理器
@@ -247,13 +261,73 @@ extern "C" fn rust_main() -> ! {
 
             // ─── Trap 返回后处理 ───
             match scause::read().cause() {
+                scause::Trap::Interrupt(scause::Interrupt::SupervisorExternal) => {
+                    impls::handle_external_interrupt();
+                    unsafe { (*processor).make_current_suspend() };
+                }
                 // ─── 系统调用（ecall 指令触发） ───
                 scause::Trap::Exception(scause::Exception::UserEnvCall) => {
                     use tg_syscall::{SyscallId as Id, SyscallResult as Ret};
-                    let ctx = &mut task.context.context;
-                    // 将 sepc 向前移动 4 字节，使返回用户态时跳过 ecall 指令
-                    ctx.move_next();
+                    {
+                        let ctx = &mut task.context.context;
+                        // 将 sepc 向前移动 4 字节，使返回用户态时跳过 ecall 指令
+                        ctx.move_next();
+                    }
+                    let raw_id = task.context.context.a(7);
+                    if raw_id == SYSCALL_FRAMEBUFFER {
+                        match impls::framebuffer_info(task) {
+                            Some((fb_ptr, fb_len, width, height)) => {
+                                let ctx = &mut task.context.context;
+                                *ctx.a_mut(0) = fb_ptr;
+                                *ctx.a_mut(1) = fb_len;
+                                *ctx.a_mut(2) = width;
+                                *ctx.a_mut(3) = height;
+                            }
+                            None => {
+                                let ctx = &mut task.context.context;
+                                *ctx.a_mut(0) = usize::MAX;
+                                *ctx.a_mut(1) = 0;
+                                *ctx.a_mut(2) = 0;
+                                *ctx.a_mut(3) = 0;
+                            }
+                        }
+                        unsafe { (*processor).make_current_suspend() };
+                        continue;
+                    }
+                    if raw_id == SYSCALL_FRAMEBUFFER_FLUSH {
+                        let ctx = &mut task.context.context;
+                        *ctx.a_mut(0) = impls::framebuffer_flush() as usize;
+                        unsafe { (*processor).make_current_suspend() };
+                        continue;
+                    }
+                    if raw_id == SYSCALL_SET_INPUT_MODE {
+                        let mode = task.context.context.a(0) as u8;
+                        let ctx = &mut task.context.context;
+                        *ctx.a_mut(0) = impls::set_input_mode(mode) as usize;
+                        unsafe { (*processor).make_current_suspend() };
+                        continue;
+                    }
+                    if raw_id == SYSCALL_MQ_SEND {
+                        let to_pid = task.context.context.a(0);
+                        let message = task.context.context.a(1) as u32;
+                        let ctx = &mut task.context.context;
+                        *ctx.a_mut(0) = impls::mq_send(to_pid, message) as usize;
+                        unsafe { (*processor).make_current_suspend() };
+                        continue;
+                    }
+                    if raw_id == SYSCALL_MQ_RECV {
+                        let current_pid = task.pid.get_usize();
+                        let ctx = &mut task.context.context;
+                        match impls::mq_recv(current_pid) {
+                            Some(message) => *ctx.a_mut(0) = message as usize,
+                            None => *ctx.a_mut(0) = usize::MAX,
+                        }
+                        unsafe { (*processor).make_current_suspend() };
+                        continue;
+                    }
+
                     // 解析系统调用号和参数
+                    let ctx = &mut task.context.context;
                     let id: Id = ctx.a(7).into();
                     let args = [ctx.a(0), ctx.a(1), ctx.a(2), ctx.a(3), ctx.a(4), ctx.a(5)];
                     // 分发并处理系统调用
@@ -309,6 +383,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 /// 4. 堆区域：可写、可读、有效
 /// 5. 异界传送门页面：全权限（内核和用户共享）
 fn kernel_space(layout: tg_linker::KernelLayout, memory: usize, portal: usize) {
+    const UART_MMIO_START: usize = 0x1000_0000;
+    const UART_MMIO_END: usize = 0x1000_1000;
+    const VIRTIO_MMIO_START: usize = 0x1000_1000;
+    const VIRTIO_MMIO_END: usize = 0x1001_0000;
+    const PLIC_MMIO_START: usize = 0x0c00_0000;
+    const PLIC_MMIO_END: usize = 0x0c40_0000;
+
     let mut space = AddressSpace::new();
     // 映射内核各段（恒等映射：VPN == PPN）
     for region in layout.iter() {
@@ -336,6 +417,21 @@ fn kernel_space(layout: tg_linker::KernelLayout, memory: usize, portal: usize) {
         PPN::new(s.floor().val()),
         build_flags("_WRV"),
     );
+    // 映射设备 MMIO（UART / VirtIO / PLIC）
+    for (name, start, end) in [
+        ("uart-mmio", UART_MMIO_START, UART_MMIO_END),
+        ("virtio-mmio", VIRTIO_MMIO_START, VIRTIO_MMIO_END),
+        ("plic-mmio", PLIC_MMIO_START, PLIC_MMIO_END),
+    ] {
+        log::info!("({name}) -> {start:#10x}..{end:#10x}");
+        let s = VAddr::<Sv39>::new(start);
+        let e = VAddr::<Sv39>::new(end);
+        space.map_extern(
+            s.floor()..e.ceil(),
+            PPN::new(s.floor().val()),
+            build_flags("_WRV"),
+        );
+    }
     // 映射异界传送门页面到虚拟地址空间最高页
     // 标志位 __G_XWRV：全局、可执行、可写、可读、有效
     space.map_extern(
@@ -365,10 +461,12 @@ fn map_portal(space: &AddressSpace<Sv39, Sv39Manager>) {
 /// 包括 IO、Process、Scheduling、Clock、Memory 等系统调用接口。
 mod impls {
     use crate::{
-        build_flags, process::Process as ProcStruct, processor::ProcManager, Sv39, APPS, PROCESSOR,
+        build_flags, gpu, plic::{IntrTargetPriority, Plic}, process::Process as ProcStruct,
+        processor::ProcManager, uart, Sv39, APPS, PROCESSOR,
     };
-    use alloc::alloc::{alloc_zeroed, dealloc};
-    use core::{alloc::Layout, ptr::NonNull};
+    use alloc::{alloc::{alloc_zeroed, dealloc}, collections::{BTreeMap, VecDeque}};
+    use core::{alloc::Layout, ptr::NonNull, sync::atomic::{AtomicBool, AtomicU8, Ordering}};
+    use spin::{Lazy, Mutex};
     use tg_console::log;
     use tg_kernel_vm::{
         page_table::{MmuMeta, Pte, VAddr, VmFlags, PPN, VPN},
@@ -377,6 +475,18 @@ mod impls {
     use tg_syscall::*;
     use tg_task_manage::{PManager, ProcId};
     use xmas_elf::ElfFile;
+
+    const MODE_POLLING: u8 = 0;
+    const MODE_INTERRUPT: u8 = 1;
+    const PLIC_BASE: usize = 0x0c00_0000;
+    const HART_ID: usize = 0;
+    const FB_VADDR: usize = 0x1000_0000;
+
+    static INPUT_MODE: AtomicU8 = AtomicU8::new(MODE_POLLING);
+    static INPUT_READY: AtomicBool = AtomicBool::new(false);
+    static INPUT_KEY: AtomicU8 = AtomicU8::new(0);
+    static MESSAGE_QUEUES: Lazy<Mutex<BTreeMap<usize, VecDeque<u32>>>> =
+        Lazy::new(|| Mutex::new(BTreeMap::new()));
 
     // ─── Sv39 页表管理器 ───
 
@@ -529,39 +639,204 @@ mod impls {
             }
         }
 
-        /// read 系统调用：从标准输入读取数据
-        ///
-        /// 通过 SBI console_getchar 接口逐字符读取，
-        /// 同样需要地址翻译和可写权限检查。
+        /// read 系统调用：从标准输入读取数据（非阻塞）
         #[inline]
         fn read(&self, _caller: Caller, fd: usize, buf: usize, count: usize) -> isize {
-            if fd == STDIN {
-                const WRITEABLE: VmFlags<Sv39> = build_flags("W_V");
-                if let Some(mut ptr) = PROCESSOR
-                    .get_mut()
-                    .current()
-                    .unwrap()
-                    .address_space
-                    .translate::<u8>(VAddr::new(buf), WRITEABLE)
-                {
-                    let mut ptr = unsafe { ptr.as_mut() } as *mut u8;
-                    for _ in 0..count {
-                        let c = tg_sbi::console_getchar() as u8;
-                        unsafe {
-                            *ptr = c;
-                            ptr = ptr.add(1);
-                        }
-                    }
-                    count as _
-                } else {
-                    log::error!("ptr not writeable");
-                    -1
-                }
-            } else {
+            if count == 0 {
+                return 0;
+            }
+            if fd != STDIN {
                 log::error!("unsupported fd: {fd}");
+                return -1;
+            }
+
+            let mode = INPUT_MODE.load(Ordering::Acquire);
+            let key = if mode == MODE_POLLING {
+                pop_input_key().or_else(poll_uart_char)
+            } else {
+                pop_input_key()
+            };
+            let Some(c) = key else {
+                return -2;
+            };
+
+            const WRITABLE: VmFlags<Sv39> = build_flags("W_V");
+            if let Some(mut ptr) = PROCESSOR
+                .get_mut()
+                .current()
+                .unwrap()
+                .address_space
+                .translate::<u8>(VAddr::new(buf), WRITABLE)
+            {
+                unsafe { *ptr.as_mut() = c };
+                1
+            } else {
+                log::error!("ptr not writeable");
                 -1
             }
         }
+    }
+
+    #[inline]
+    fn push_input_key(c: u8) {
+        INPUT_KEY.store(c, Ordering::Release);
+        INPUT_READY.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn pop_input_key() -> Option<u8> {
+        if INPUT_READY.swap(false, Ordering::AcqRel) {
+            Some(INPUT_KEY.load(Ordering::Acquire))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[inline]
+    fn poll_uart_char() -> Option<u8> {
+        uart::read_nonblocking()
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    #[inline]
+    fn poll_uart_char() -> Option<u8> {
+        None
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn uart_set_irq(enable: bool) {
+        uart::set_rx_interrupt(enable);
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    fn uart_set_irq(_enable: bool) {}
+
+    #[cfg(target_arch = "riscv64")]
+    fn plic_init_uart() {
+        let mut plic = unsafe { Plic::new(PLIC_BASE) };
+        plic.set_threshold(HART_ID, IntrTargetPriority::Supervisor, 0);
+        plic.set_threshold(HART_ID, IntrTargetPriority::Machine, 1);
+        plic.set_priority(uart::UART_IRQ as usize, 1);
+        plic.enable(HART_ID, IntrTargetPriority::Supervisor, uart::UART_IRQ as usize);
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    fn plic_init_uart() {}
+
+    #[cfg(target_arch = "riscv64")]
+    fn plic_claim() -> u32 {
+        let mut plic = unsafe { Plic::new(PLIC_BASE) };
+        plic.claim(HART_ID, IntrTargetPriority::Supervisor)
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    fn plic_claim() -> u32 {
+        0
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn plic_complete(irq: u32) {
+        let mut plic = unsafe { Plic::new(PLIC_BASE) };
+        plic.complete(HART_ID, IntrTargetPriority::Supervisor, irq);
+    }
+
+    #[cfg(not(target_arch = "riscv64"))]
+    fn plic_complete(_irq: u32) {}
+
+    fn apply_input_mode(mode: u8) {
+        INPUT_MODE.store(mode, Ordering::Release);
+        match mode {
+            MODE_INTERRUPT => {
+                uart_set_irq(true);
+                #[cfg(target_arch = "riscv64")]
+                unsafe {
+                    riscv::register::sie::set_sext();
+                }
+            }
+            _ => {
+                uart_set_irq(false);
+                #[cfg(target_arch = "riscv64")]
+                unsafe {
+                    riscv::register::sie::clear_sext();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn init_graphics() {
+        gpu::init_graphics();
+    }
+
+    pub(crate) fn init_input() {
+        uart::init();
+        plic_init_uart();
+        apply_input_mode(MODE_POLLING);
+    }
+
+    pub(crate) fn handle_external_interrupt() {
+        if INPUT_MODE.load(Ordering::Acquire) != MODE_INTERRUPT {
+            let irq = plic_claim();
+            if irq != 0 {
+                plic_complete(irq);
+            }
+            return;
+        }
+
+        let irq = plic_claim();
+        if irq == uart::UART_IRQ {
+            while let Some(c) = poll_uart_char() {
+                push_input_key(c);
+            }
+        }
+        if irq != 0 {
+            plic_complete(irq);
+        }
+    }
+
+    pub(crate) fn set_input_mode(mode: u8) -> isize {
+        match mode {
+            MODE_POLLING | MODE_INTERRUPT => {
+                apply_input_mode(mode);
+                0
+            }
+            _ => -1,
+        }
+    }
+
+    pub(crate) fn framebuffer_info(process: &mut ProcStruct) -> Option<(usize, usize, usize, usize)> {
+        let (fb_ptr, fb_len, width, height) = gpu::framebuffer_info()?;
+        if !process.fb_mapped {
+            let start = VAddr::<Sv39>::new(FB_VADDR).floor();
+            let end = VAddr::<Sv39>::new(FB_VADDR + fb_len).ceil();
+            process.address_space.map_extern(
+                start..end,
+                PPN::new(fb_ptr >> Sv39::PAGE_BITS),
+                build_flags("U_WRV"),
+            );
+            process.fb_mapped = true;
+        }
+        Some((FB_VADDR, fb_len, width, height))
+    }
+
+    pub(crate) fn framebuffer_flush() -> isize {
+        gpu::framebuffer_flush()
+    }
+
+    pub(crate) fn mq_send(to_pid: usize, message: u32) -> isize {
+        let mut queues = MESSAGE_QUEUES.lock();
+        let queue = queues.entry(to_pid).or_default();
+        if queue.len() >= 1024 {
+            -2
+        } else {
+            queue.push_back(message);
+            0
+        }
+    }
+
+    pub(crate) fn mq_recv(current_pid: usize) -> Option<u32> {
+        let mut queues = MESSAGE_QUEUES.lock();
+        queues.get_mut(&current_pid).and_then(VecDeque::pop_front)
     }
 
     /// 进程管理系统调用实现

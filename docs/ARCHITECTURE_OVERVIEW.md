@@ -1,159 +1,173 @@
-# ch5-T1L3 软件架构总览
+# ch5-T3L5 软件架构总览
 
-本文描述 `tg-rcore-tutorial-ch5-T1L3` 作为独立 crate 的实现结构、执行路径与模块分工。
+本文描述 `tg-rcore-tutorial-ch5-T3L5` 当前代码的真实结构与运行路径。
+
+相较于基础 chapter5 版本，本阶段在“进程语义”之外，新增了 **图形输出、输入模式切换、外部中断处理、轻量消息队列 IPC**，用于支撑用户态多进程 `pingpong`。
+
+---
 
 ## 1. 系统定位
 
-`ch5-T1L3` 是运行在 RISC-V S 态的 `no_std` 裸机内核样例，在 ch4 地址空间基础上进一步引入“完整进程管理语义”。
+`ch5-T3L5` 是运行在 RISC-V S 态的 `no_std` 教学内核，具备两条能力主线：
 
-本 crate 的关键能力：
-
-- 基于 PCB 的进程生命周期管理；
-- `fork/exec/wait/exit/getpid` 进程语义闭环；
-- `spawn` 直接创建子进程（不复制父进程地址空间）；
-- 带优先级的 stride 调度；
-- ch4 内存接口迁移（`mmap/munmap/sbrk`）并与进程结构对接。
-
-与 ch3/ch4 的核心差异：
-
-- ch3 聚焦多任务轮转；
-- ch4 聚焦地址空间隔离；
-- ch5 聚焦“进程关系 + 创建替换回收 + 调度策略”。
+1. **通用进程主线**：`fork/exec/wait/exit/getpid/spawn/sbrk` + stride 调度 + `mmap/munmap`。
+2. **游戏运行时主线**：
+   - framebuffer 查询与刷新 syscall；
+   - polling / interrupt-like 输入模式 syscall；
+   - 面向 PID 的内核消息队列（send/recv）syscall；
+   - UART + PLIC 外部中断接入与 MMIO 映射。
 
 ---
 
 ## 2. 目录与模块职责
 
 ```text
-tg-rcore-tutorial-ch5-T1L3/
-├── .cargo/config.toml         # 默认目标、QEMU runner、tg-user 配置
-├── build.rs                   # 生成 linker.ld，构建用户程序并嵌入 APP_ASM
-├── Cargo.toml                 # crate 元信息、features 与依赖
-├── README.md                  # 章节说明文档
-├── exercise.md                # 练习要求（spawn + stride + mmap/munmap 迁移）
+tg-rcore-tutorial-ch5-T3L5/
+├── .cargo/config.toml         # QEMU + virtio-gpu + serial runner
+├── build.rs                   # 生成 linker.ld，编译并内嵌用户程序
+├── docs/
+│   ├── ARCHITECTURE_OVERVIEW.md
+│   └── EXERCISE_IMPLEMENTATION_REPORT.md
 └── src/
-    ├── main.rs                # 启动、内核空间、trap/syscall 分发、接口实现
-    ├── process.rs             # Process 定义（fork/exec/from_elf/sbrk/priority）
-    └── processor.rs           # 全局 PROCESSOR 与 ProcManager 调度管理
+    ├── main.rs                # 启动、trap 主循环、syscall 分发、接口实现
+    ├── process.rs             # Process（含地址空间、堆、stride、fb_mapped）
+    ├── processor.rs           # ProcManager + 进程状态管理
+    ├── gpu.rs                 # VirtIO GPU 初始化、framebuffer 获取与 flush
+    ├── uart.rs                # NS16550a 读写与 RX 中断开关
+    └── plic.rs                # PLIC claim/complete/enable/priority
 ```
+
+用户态关键程序位于：
+
+- `tg-rcore-tutorial-user-T3L3/src/bin/pingpong.rs`
 
 ---
 
 ## 3. 分层架构
 
 ```text
-用户程序（shell/initproc + app ecall）
+用户程序（initproc/user_shell/pingpong）
       │
       ▼
 syscall 语义层（main.rs::impls）
+  ├─ 标准 syscall: IO/Process/Scheduling/Clock/Memory
+  └─ 自定义 syscall: framebuffer/input_mode/mq_send/mq_recv
       │
       ▼
-进程对象层（process.rs::Process）
+进程与调度层（process.rs + processor.rs）
       │
       ▼
-进程管理与调度层（processor.rs::ProcManager + tg-task-manage::PManager）
+设备与中断层（gpu.rs + uart.rs + plic.rs）
       │
       ▼
-地址空间/上下文层（tg-kernel-vm + tg-kernel-context::foreign）
+地址空间层（tg-kernel-vm + ForeignContext + portal）
       │
       ▼
 RISC-V Sv39 + QEMU virt
 ```
 
-### 3.1 `main.rs`：系统编排与执行主循环
+---
 
-主要职责：
+## 4. 核心运行路径
 
-1. 初始化内核堆、内核地址空间、传送门与 syscall 框架；
-2. 通过 `initproc` 启动第一个用户进程；
-3. 在主循环中从 `PROCESSOR` 拉取就绪进程执行；
-4. 处理 `ecall` 并将结果映射为进程状态迁移：
-   - `EXIT` -> `make_current_exited`；
-   - 其他 syscall -> `make_current_suspend`；
-   - 异常 -> 杀死当前进程。
+### 4.1 启动路径
 
-### 3.2 `process.rs`：进程抽象与地址空间操作
+`rust_main` 关键步骤：
 
-`Process` 是 ch5 的核心对象，封装：
+1. 清 BSS、初始化 console/log、初始化堆；
+2. 创建并映射 portal 页，建立内核地址空间；
+3. 初始化图形与输入子系统（`init_graphics` / `init_input`）；
+4. 初始化 syscall 框架；
+5. 从内嵌 `APPS` 加载 `initproc`，进入调度循环。
 
-- `pid`；
-- `ForeignContext`（含 `satp`）；
-- 独立 `AddressSpace`；
-- 堆管理状态（`heap_bottom/program_brk`）；
-- stride 调度字段（`stride/priority`）。
+### 4.2 Trap 路径
 
-关键方法：
+调度循环中每次用户执行返回后：
 
-- `from_elf`：构建全新进程；
-- `fork`：深拷贝父进程地址空间生成子进程；
-- `exec`：保留 PID，替换程序映像与上下文；
-- `set_priority/pass/advance_stride`：服务 stride 调度；
-- `change_program_brk`：实现 `sbrk`。
+- `SupervisorExternal`：进入 `handle_external_interrupt`，处理 UART 中断并回写输入缓冲；
+- `UserEnvCall`：
+  - 先前移 `sepc`；
+  - 优先拦截自定义 syscall（framebuffer / flush / input_mode / mq）；
+  - 其余再走 `tg_syscall::handle`。
 
-### 3.3 `processor.rs`：进程管理与调度实现
+### 4.3 自定义 syscall 编号
 
-- `Processor`：全局 `PManager<Process, ProcManager>` 包装；
-- `ProcManager`：
-  - `tasks: BTreeMap<ProcId, Process>` 保存实体；
-  - `ready_queue: VecDeque<ProcId>` 保存可运行队列；
-  - `fetch()` 扫描最小 stride 进程，并在选中后 `advance_stride()`。
+- `0x1000_0001`：framebuffer_info
+- `0x1000_0002`：framebuffer_flush
+- `0x1000_0003`：set_input_mode
+- `0x1000_0010`：mq_send
+- `0x1000_0011`：mq_recv
 
 ---
 
-## 4. 运行时关键路径
+## 5. 地址空间与设备映射设计
 
-### 4.1 启动阶段
+### 5.1 内核侧 MMIO 恒等映射
 
-1. `_start` 设栈进入 `rust_main`；
-2. 初始化内核空间并激活 Sv39；
-3. 初始化 `PROCESSOR` 管理器；
-4. 从 `APPS` 取出 `initproc` 构造第一个进程并入队。
+`kernel_space()` 中对以下设备区间做恒等映射：
 
-### 4.2 调度阶段
+- UART: `0x1000_0000..0x1000_1000`
+- VirtIO MMIO: `0x1000_1000..0x1001_0000`
+- PLIC: `0x0c00_0000..0x0c40_0000`
 
-1. `find_next()` 选择可运行进程；
-2. 通过 `MultislotPortal` 切换到用户态执行；
-3. trap 回到内核后分发 syscall；
-4. 根据返回结果更新进程状态并继续下一轮。
+这保证内核可直接访问设备寄存器，避免外设访问页故障。
 
-### 4.3 进程关系阶段
+### 5.2 用户侧 framebuffer 固定映射
 
-- `fork` 创建子进程并绑定父 PID；
-- `wait` 回收子进程退出码；
-- `spawn` 直接创建执行目标程序的新子进程；
-- `exec` 用新 ELF 替换当前进程镜像。
+- 约定用户可见地址 `FB_VADDR = 0x1000_0000`；
+- `framebuffer_info(process)` 首次调用时将物理 framebuffer 通过 `map_extern` 映射到该固定 VA；
+- 通过 `Process.fb_mapped` 防止重复映射。
 
 ---
 
-## 5. 系统调用分工（ch5 视角）
+## 6. 输入系统架构
 
-- IO：`read/write`（含地址翻译与权限校验）；
-- Process：`exit/fork/exec/wait/getpid/spawn/sbrk`；
-- Scheduling：`sched_yield/set_priority`；
-- Clock：`clock_gettime`；
-- Memory：`mmap/munmap`（迁移自 ch4 模型并对接当前进程）。
+支持两种模式：
 
----
+1. **Polling**：`read(STDIN)` 优先消费内核缓存，若无则轮询 UART；
+2. **Interrupt-like**：启用 UART RX 中断，字符由外部中断路径写入缓存。
 
-## 6. 配置与外部依赖
+模式切换由 `set_input_mode` 完成，内部会同步配置：
 
-主要依赖：
-
-- `tg-task-manage`：进程关系与状态机管理；
-- `tg-kernel-vm`：页表与地址空间抽象；
-- `tg-kernel-context`：跨地址空间上下文执行；
-- `tg-syscall`：syscall 分发框架；
-- `tg-linker`：内核/应用链接与元数据。
+- UART RX 中断开关；
+- `sie.sext` 使能/关闭。
 
 ---
 
-## 7. 当前实现边界
+## 7. 内核消息队列 IPC
 
-当前实现保持教程最小可运行目标，暂不覆盖：
+### 7.1 数据结构
 
-- 信号机制与复杂进程控制；
-- 多核并发调度；
-- 完整终端作业控制；
-- 高级公平性与负载均衡策略。
+- 全局结构：`BTreeMap<usize, VecDeque<u32>>`
+- key: 目标 pid
+- value: 消息队列（FIFO）
 
-但已形成“进程创建-替换-等待-回收 + 优先级调度”的完整教学闭环。
+### 7.2 语义
+
+- `mq_send(to_pid, msg)`：投递到目标队列；队列上限 1024，满时返回 `-2`；
+- `mq_recv(cur_pid)`：从当前 pid 队列弹出一条，无消息返回 `None`（用户态体现为 `usize::MAX`）。
+
+---
+
+## 8. 用户态 PingPong 协作模型
+
+`pingpong` 使用 **1 主进程 + 2 子进程**：
+
+1. `input_worker`：唯一键盘读取者，按键转消息发送给主进程；
+2. `ticker_worker`：周期发送 `MSG_TICK`，驱动逻辑帧；
+3. `game(父进程)`：消费消息、更新物理、增量渲染、打印比分、结束回收。
+
+该模型满足“输入单通道采集”目标，避免多进程同时读 stdin 的竞争。
+
+---
+
+## 9. 当前边界与约束
+
+当前实现仍是教学最小闭环，未覆盖：
+
+- 阻塞式 IPC、超时等待、广播语义；
+- 多核并发与跨核中断路由；
+- 图形层复合、字体渲染、VSync 精细控制；
+- 高级公平调度统计与抗饥饿增强。
+
+但已形成“进程 + 图形 + 输入 + IPC + 多进程协作应用”的完整可运行架构。

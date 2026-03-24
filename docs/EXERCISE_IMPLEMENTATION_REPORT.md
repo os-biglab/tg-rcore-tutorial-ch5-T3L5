@@ -1,158 +1,187 @@
-# ch5-T1L3 Exercise 实现报告（spawn / stride / mmap&munmap 迁移）
+# ch5-T3L5 增量设计与实现报告（图形 / 输入 / IPC / 多进程 PingPong）
 
-本文对应 `exercise.md` 要求，说明当前 `tg-rcore-tutorial-ch5-T1L3` 是如何完成 chapter5 练习功能的。
+本文记录 `tg-rcore-tutorial-ch5-T3L5` 相对基础 chapter5 的增量实现，重点是：
 
-## 1. 练习目标
-
-chapter5 练习包含三项主线：
-
-1. 迁移上一章 `mmap/munmap` 到新的进程管理结构；
-2. 实现 `spawn` 系统调用（ID 400）；
-3. 实现 stride 调度，并提供 `set_priority`（ID 140）。
-
-同时约束：ch5 需要前向兼容此前章节的多数测例（除 trace 相关）。
+- 在进程内核上接入图形与输入设备；
+- 增加自定义 syscall 与轻量 IPC；
+- 落地用户态多进程 `pingpong`，并修复运行期问题。
 
 ---
 
-## 2. 代码落点
+## 1. 增量目标与约束
 
-- `src/main.rs`
-  - `impl Process for SyscallContext`：`spawn` 与其他进程 syscall；
-  - `impl Scheduling for SyscallContext`：`set_priority`；
-  - `impl Memory for SyscallContext`：`mmap/munmap`。
-- `src/process.rs`
-  - 新增 stride/priority 字段与方法；
-  - `fork/exec/from_elf` 保持进程语义。
-- `src/processor.rs`
-  - `ProcManager::fetch` 按最小 stride 选进程并推进 stride。
+本阶段目标不是替换 chapter5 的通用进程语义，而是新增可运行游戏栈：
+
+1. 用户态可直接写 framebuffer，并显式 flush；
+2. 输入支持 polling / interrupt-like 两模式；
+3. 提供最小可用的进程间消息通信机制；
+4. 用多进程模型实现 `pingpong`；
+5. **约束：所有键盘输入只能由一个子进程采集**，避免输入竞争与丢键。
 
 ---
 
-## 3. spawn 系统调用实现
+## 2. 内核侧增量实现
 
-## 3.1 语义目标
+## 2.1 模块化拆分与初始化
 
-`spawn(path, count)` 直接创建一个执行目标程序的新子进程：
+在 `src/main.rs` 增加模块接入：
 
-- 成功返回子进程 PID；
-- 失败返回 `-1`；
-- 不要求复制父进程地址空间。
+- `gpu.rs`：VirtIO GPU 初始化和 framebuffer 操作；
+- `uart.rs`：UART 初始化、非阻塞读取、RX 中断开关；
+- `plic.rs`：中断优先级、使能、claim/complete。
 
-## 3.2 实现流程
+并在 `rust_main` 初始化阶段调用：
 
-在 `main.rs` 的 `impl Process for SyscallContext` 中：
+- `impls::init_graphics()`
+- `impls::init_input()`
 
-1. 通过当前进程地址空间把 `path` 翻译为可读字符串；
-2. 在 `APPS` 查找同名程序并解析 ELF；
-3. 使用 `Process::from_elf(elf)` 创建新进程；
-4. 用当前进程 PID 作为父进程关系，调用 `PManager::add` 入管理器；
-5. 返回新 PID。
+## 2.2 自定义 syscall 扩展
 
-若路径无效、找不到程序或 ELF 解析失败，返回 `-1`。
+在 trap 的 `UserEnvCall` 分支中优先分发 5 个自定义 syscall：
 
----
+- `0x1000_0001` framebuffer_info
+- `0x1000_0002` framebuffer_flush
+- `0x1000_0003` set_input_mode
+- `0x1000_0010` mq_send
+- `0x1000_0011` mq_recv
 
-## 4. stride 调度实现
+其余 syscall 继续走 `tg_syscall::handle`，因此和 chapter5 原接口兼容共存。
 
-## 4.1 进程字段设计
+## 2.3 输入路径与中断路径
 
-`process.rs` 中每个进程新增：
+`impl IO for SyscallContext::read` 中实现非阻塞语义：
 
-- `stride: usize`（初始 0）；
-- `priority: usize`（初始 16）。
+- 无输入时返回 `-2`；
+- polling 模式：先取缓冲，再轮询 UART；
+- interrupt-like 模式：只取中断写入的缓冲。
 
-并提供：
+`SupervisorExternal` trap 分支新增 `handle_external_interrupt()`：
 
-- `set_priority(prio)`：`prio < 2` 返回 `-1`；
-- `pass()`：`BIG_STRIDE / priority`；
-- `advance_stride()`：被调度后累加 stride。
+1. `plic_claim()` 取 IRQ；
+2. 若是 UART IRQ，则循环读 UART 并写入内核输入缓存；
+3. `plic_complete()` 完成中断。
 
-## 4.2 调度器改造
+## 2.4 framebuffer 映射策略
 
-`processor.rs` 的 `fetch()` 不再简单 FIFO，而是：
+`Process` 新增字段：
 
-1. 扫描 `ready_queue` 中所有 runnable 进程；
-2. 选择 stride 最小者；若并列则 PID 更小者优先；
-3. 取出该进程并调用 `advance_stride()`；
-4. 返回其 PID 供运行。
+- `fb_mapped: bool`
 
-## 4.3 set_priority 系统调用
+`framebuffer_info(process)` 在首次调用时把物理 framebuffer 映射到固定用户虚拟地址 `0x1000_0000`，后续直接复用。
 
-在 `main.rs` 的 `impl Scheduling` 中：
+该策略保证：
 
-- `set_priority` 直接委托 `current.set_priority(prio)`；
-- 与调度器的 `pass` 计算联动，控制后续时间份额。
+- 用户态地址稳定；
+- 避免重复映射导致页表混乱。
 
----
+## 2.5 内核消息队列 IPC
 
-## 5. mmap/munmap 迁移
+实现位置：`main.rs::impls`。
 
-## 5.1 迁移重点
+- 全局结构：`BTreeMap<pid, VecDeque<u32>>` + `Mutex`；
+- `mq_send`：按目标 pid 入队，队列上限 1024；
+- `mq_recv`：从当前 pid 队列弹出，无消息返回空。
 
-从 ch4 的“按进程地址空间操作”迁移到 ch5 的“当前运行进程（`PROCESSOR.current()`）地址空间操作”。
+这是最小 FIFO 语义，满足 `pingpong` 控制面通信。
 
-## 5.2 mmap 逻辑
+## 2.6 MMIO 映射补全
 
-- 校验 `addr` 页对齐；
-- 校验 `prot` 仅低三位且非 0；
-- 校验 `addr + len` 不溢出；
-- 校验与现有映射 `areas` 不重叠；
-- 根据 `prot` 映射到 `VmFlags` 并建立匿名映射。
-
-## 5.3 munmap 逻辑
-
-- 校验 `addr` 页对齐；
-- 校验范围不溢出；
-- 逐页确认目标区间已被映射；
-- 调用 `unmap(range)` 解除映射。
-
-以上语义与 chapter4 保持一致，但调用上下文切换为 ch5 的进程调度框架。
+在 `kernel_space()` 增加 UART / VirtIO / PLIC 的恒等映射，保证内核访问设备寄存器时不触发页故障。
 
 ---
 
-## 6. 兼容性说明
+## 3. 用户态 PingPong 设计与实现
 
-- chapter5 从 syscall 层移除了 trace 维护要求（按题目说明）；
-- 其余 syscall（含 memory）继续可用，以满足前向兼容测例；
-- 进程生命周期由 `PManager` 统一管理，`wait` 负责回收退出子进程。
+实现文件：`tg-rcore-tutorial-user-T3L3/src/bin/pingpong.rs`
 
----
+## 3.1 进程协作模型
 
-## 7. 验证方式
+父进程启动后 `fork` 两个子进程：
 
-在 `tg-rcore-tutorial-ch5-T1L3` 目录执行：
+1. `input_worker`（唯一输入读取者）
+   - `getchar_poll()` 读取按键；
+   - 映射为 `MSG_P1_UP/DOWN`、`MSG_P2_UP/DOWN`、`MSG_QUIT` 发给父进程。
+2. `ticker_worker`
+   - `sleep(TICK_MS)` 周期发送 `MSG_TICK`。
+3. 父进程
+   - 循环 `mq_recv()` 消费消息；
+   - 更新物理状态、渲染、输出比分；
+   - 结束时发 `MSG_QUIT` 并 `waitpid` 回收子进程。
 
-```bash
-cargo run --features exercise
-```
+## 3.2 渲染策略
 
-按题目要求在终端输入：
+采用增量渲染：
 
-```text
-tg-rcore-tutorial-ch5_usertest
-```
+- `RenderState` 缓存上一帧关键对象位置与状态；
+- 仅重绘变化区域（球、挡板、分数、模式条、结束条）；
+- 每帧完成后 `framebuffer_flush()`。
 
-或直接运行：
+## 3.3 物理与速度成长
 
-```bash
-./test.sh exercise
-```
-
-重点检查：
-
-- `spawn` 能创建并运行指定程序；
-- `set_priority` 合法/非法输入返回值正确；
-- stride 调度体现优先级差异；
-- `mmap/munmap` 参数与映射校验符合预期。
+- 球与上下边界碰撞反弹；
+- 与左右挡板 AABB 碰撞反弹；
+- 每次挡板回球后调用 `boost_after_paddle_hit()` 提升速度（含上限）；
+- 每次失分后 `reset_ball()` 按总比分提高发球速度，实现“越打越快”。
 
 ---
 
-## 8. 已知边界
+## 4. 关键问题与修复记录
 
-当前实现以教学最小闭环为目标：
+## 4.1 Trap 分发借用冲突（编译错误 E0499）
 
-- 调度选取采用线性扫描（可读性优先）；
-- 未实现更复杂的公平性修正与统计；
-- 内存错误恢复策略保持简化。
+问题：在 syscall 分发中同时持有 `ctx` 可变借用和 `task` 可变借用。
 
-这与 chapter5 实验要求一致，并保留后续扩展空间。
+修复：重排读写时序，避免重叠借用；先短借用读取寄存器，再调用需要 `&mut task` 的路径。
+
+## 4.2 输入模式无效 / 不响应
+
+问题：早期输入链路未完整贯通 UART + PLIC + trap。
+
+修复：
+
+- 加入 UART 非阻塞读取；
+- 完整接入 PLIC claim/complete；
+- `set_input_mode` 联动配置 UART RX IRQ 和 `sie.sext`。
+
+## 4.3 挡板碰撞异常（提前反弹/穿透）
+
+问题：球坐标使用场内相对坐标，而挡板 X 使用屏幕绝对坐标，比较坐标系不一致。
+
+修复：在碰撞中统一到场内相对坐标（`p1_left/right`、`p2_left/right` 基于 `field_x` 修正）。
+
+## 4.4 图形外设访问页故障
+
+问题：缺失 MMIO 映射时访问设备寄存器可能触发页故障。
+
+修复：`kernel_space()` 增加 UART/VirtIO/PLIC 设备区间恒等映射。
+
+---
+
+## 5. 验证结果与建议用例
+
+建议最小验证流程：
+
+1. 在 `tg-rcore-tutorial-ch5-T3L5` 目录执行 `cargo run`；
+2. shell 中输入 `pingpong`；
+3. 选择输入模式（`p` 或 `i`）；
+4. 使用 `w/s` 控制左挡板，`i/k` 控制右挡板，`q` 退出。
+
+观察点：
+
+- 比分日志持续更新；
+- 两侧挡板碰撞无提前反弹和穿透；
+- 速度随回球与比分逐渐上升；
+- 结束时子进程可被 `waitpid` 正常回收。
+
+---
+
+## 6. 当前边界
+
+本阶段 IPC 与输入系统有意保持轻量，尚未覆盖：
+
+- 阻塞接收 / 超时接收；
+- 多消息优先级与 QoS；
+- 高速球“扫掠碰撞”抗隧穿（当前采用离散帧碰撞 + 速度上限）；
+- 更复杂渲染层与文本 HUD。
+
+但已满足 chapter5-T3L5 目标：在进程语义内核上稳定跑通多进程图形应用。

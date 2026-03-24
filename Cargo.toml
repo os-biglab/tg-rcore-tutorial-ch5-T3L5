@@ -1,6 +1,6 @@
 [package]
-name = "tg-rcore-tutorial-ch5-T1L3"
-description = "Chapter 5 T1L3 of rCore Tutorial: Process management with fork, exec and wait syscalls."
+name = "tg-rcore-tutorial-ch5-T3L5"
+description = "Chapter 5 T3L5 of rCore Tutorial: Process management with fork, exec and wait syscalls."
 version = "0.0.1-preview.1"
 edition = "2024"
 authors = ["YdrMaster <ydrml@hotmail.com>","Yifan Wang<w-yf22@mails.tsinghua.edu.cn>","Yu Chen <yuchen@tsinghua.edu.cn>"]
@@ -9,7 +9,7 @@ homepage = "https://github.com/os-biglab/tg-rcore-tutorial-ch5-T1L3/tree/test"
 documentation = "https://github.com/os-biglab/tg-rcore-tutorial-ch5-T1L3/tree/test/docs"
 license = "GPL-3.0"
 readme = "README.md"
-keywords = ["rcore", "tutorial", "no-std", "riscv", "process"]
+keywords = ["ai","ai4ose","kernel","learning","os"]
 categories = ["no-std", "embedded"]
 exclude = [
     "tg-user/**",
@@ -38,6 +38,7 @@ tg-kernel-alloc = { package = "tg-rcore-tutorial-kernel-alloc", version = "0.4.5
 tg-kernel-vm = { package = "tg-rcore-tutorial-kernel-vm", version = "0.4.5" }
 tg-syscall = { package = "tg-rcore-tutorial-syscall", version = "0.4.5", features = ["kernel"] }
 tg-task-manage = { package = "tg-rcore-tutorial-task-manage", version = "0.4.5", features = ["proc"] }
+virtio-drivers = { package = "virtio-drivers", version = "0.1.0" }
 
 [build-dependencies]
 tg-linker = { package = "tg-rcore-tutorial-linker", version = "0.4.5" }
